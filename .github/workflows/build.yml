@@ -1,0 +1,72 @@
+name: Build Half-Life Reprocessing APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Extract source zips
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/zips
+          mkdir -p /tmp/zips/mod /tmp/zips/sdk build
+          MOD_ZIP=$(find . -maxdepth 2 -iname '*ReprocessingSource*.zip' | head -n1)
+          SDK_ZIP=$(find . -maxdepth 2 -iname '*hlsdk*portable*.zip' | head -n1)
+          PORT_ZIP=$(find . -maxdepth 2 -iname 'android-port*.zip' | head -n1)
+          [ -n "$PORT_ZIP" ] || { echo "::error::Upload android-port.zip to the repository"; exit 1; }
+          unzip -q "$PORT_ZIP" -d build
+          [ -n "$MOD_ZIP" ] || { echo "::error::Upload ReprocessingSourceCode-main.zip to the repository"; exit 1; }
+          [ -n "$SDK_ZIP" ] || { echo "::error::Upload hlsdk-portable-master.zip to the repository"; exit 1; }
+          unzip -q "$MOD_ZIP" -d /tmp/zips/mod
+          unzip -q "$SDK_ZIP" -d /tmp/zips/sdk
+          MOD=$(find /tmp/zips/mod -name hl_cdll.vcxproj | head -n1)
+          SDK=$(find /tmp/zips/sdk -path '*/public/build.h' | head -n1)
+          [ -n "$MOD" ] && [ -n "$SDK" ] || { echo "::error::A zip does not contain the expected source"; exit 1; }
+          cp -r "${MOD%/projects/vs2019/hl_cdll.vcxproj}" build/src
+          cp -r "${SDK%/public/build.h}" build/sdk
+          cp -r build/sdk/android build/android
+          # GitHub source zips leave submodules empty, so fetch FreeVGUI at a fixed commit.
+          rm -rf build/sdk/freevgui
+          git init -q build/sdk/freevgui
+          git -C build/sdk/freevgui fetch -q --depth 1 https://github.com/FWGS/freevgui.git 73bfb4659f3d9eb28b79e5b26baea8c6b888d5eb
+          git -C build/sdk/freevgui checkout -q FETCH_HEAD
+
+      - name: Apply port changes
+        run: |
+          cd build
+          python3 -I port/patch.py src
+          python3 -I port/android_setup.py
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+
+      - name: Install NDK and CMake
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;26.1.10909125" "cmake;3.22.1" "platforms;android-34" >/dev/null
+
+      - name: Build APK
+        run: |
+          cd build/android
+          gradle --no-daemon assembleRelease
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Reprocessing-android-apk
+          path: build/android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
